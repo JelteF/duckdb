@@ -1,0 +1,81 @@
+# name: test/sql/optimizer/test_common_subplan_delim_join_projection_maps.test
+# description: Common subplan materialization invalidates stale projection maps of delim joins
+# group: [optimizer]
+
+# delim joins are only kept as such without the CTE rewrite
+statement ok
+SET delim_join_as_cte = false;
+
+statement ok
+CREATE TABLE csp_dj_schemas(oid BIGINT, name VARCHAR);
+
+statement ok
+CREATE TABLE csp_dj_columns(table_oid BIGINT, name VARCHAR, type_name VARCHAR);
+
+statement ok
+CREATE TABLE csp_dj_tables(oid BIGINT);
+
+statement ok
+INSERT INTO csp_dj_schemas VALUES (1, 'main'), (2, 'pg_catalog');
+
+statement ok
+INSERT INTO csp_dj_columns VALUES (100, 'id', 'int4'), (100, 'data', 'text'), (101, 'x', 'int4');
+
+statement ok
+INSERT INTO csp_dj_tables VALUES (100), (102);
+
+# the scalar subquery in csp_dj_types is shared between both uses of the view
+statement ok
+CREATE VIEW csp_dj_types AS
+SELECT oid, name, coll, (SELECT oid FROM csp_dj_schemas WHERE name = 'pg_catalog') AS schema_oid
+FROM (VALUES (23, 'int4', 7), (25, 'text', 100)) t(oid, name, coll);
+
+statement ok
+CREATE VIEW csp_dj_attributes AS
+SELECT c.table_oid, c.name, t.oid AS type_oid
+FROM csp_dj_columns c
+JOIN csp_dj_types t ON t.name = c.type_name;
+
+# the delim join of the correlated subquery sits on top of the join between the tables and the attributes
+query TI rowsort
+SELECT a.name, (SELECT t.coll FROM csp_dj_types t WHERE t.oid = a.type_oid)
+FROM csp_dj_tables c
+JOIN csp_dj_attributes a ON c.oid = a.table_oid;
+----
+data	100
+id	7
+
+# issue #27850
+statement ok
+CREATE TABLE csp_dj_o(k INTEGER, g INTEGER);
+
+statement ok
+CREATE TABLE csp_dj_f(k INTEGER, g INTEGER, w INTEGER);
+
+statement ok
+INSERT INTO csp_dj_o SELECT i % 5, i % 3 FROM range(20) r(i);
+
+statement ok
+INSERT INTO csp_dj_f SELECT i % 5, i % 3, i % 9 FROM range(2048) r(i);
+
+query III
+SELECT o.k, o.g, min(f.w)
+FROM csp_dj_f f
+JOIN csp_dj_o o ON f.k = o.k
+WHERE EXISTS (
+	SELECT 1
+	FROM (SELECT k, g FROM csp_dj_f GROUP BY k, g HAVING min(w) >= 3) s
+	WHERE s.k = f.k AND s.g = f.g
+)
+GROUP BY o.k, o.g
+UNION ALL
+SELECT o.k, o.g, min(f.w)
+FROM csp_dj_f f
+JOIN csp_dj_o o ON f.k = o.k
+WHERE EXISTS (
+	SELECT 1
+	FROM (SELECT k, g FROM csp_dj_f GROUP BY k, g HAVING min(w) >= 3) s
+	WHERE s.k = f.k AND s.g = f.g
+)
+GROUP BY o.k, o.g;
+----
