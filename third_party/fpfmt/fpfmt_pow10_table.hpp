@@ -7,12 +7,18 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
+#pragma once
+
+#include <stdint.h>
+
+namespace duckdb_fpfmt {
+
 enum {
 	pow10Min = -348,
 	pow10Max = 347,
 };
 
-static uint64_t pow10Tab[pow10Max-pow10Min+1][2] = {
+static const uint64_t pow10Tab[pow10Max-pow10Min+1][2] = {
 	{0xfa8fd5a0081c0289, 0xe8cd3796329f1bac}, // 1e-348 * 2**1284
 	{0x9c99e58405118196, 0xf18042bddfa3714b}, // 1e-347 * 2**1280
 	{0xc3c05ee50655e1fb, 0xade0536d578c4d9e}, // 1e-346 * 2**1277
@@ -710,3 +716,5 @@ static uint64_t pow10Tab[pow10Max-pow10Min+1][2] = {
 	{0xa7655d1d21039120, 0x9071ee70f0f1de6a}, // 1e346 * 2**-1022
 	{0xd13eb46469447568, 0xb48e6a0d2d2e5604}, // 1e347 * 2**-1025
 };
+
+} // namespace duckdb_fpfmt

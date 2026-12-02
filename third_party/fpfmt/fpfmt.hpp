@@ -10,18 +10,64 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-#include <stdio.h>
-#include "../bench.h"
-#include "pow10.h"
+#pragma once
 
-static uint64_t rotateRight64(uint64_t x, int s) {
+#include <stdint.h>
+#include <string.h>
+#include "fpfmt_pow10_table.hpp"
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
+
+namespace duckdb_fpfmt {
+
+// mul64 returns the high 64 bits of a*b and stores the low 64 bits in *lo.
+static inline uint64_t mul64(uint64_t a, uint64_t b, uint64_t *lo) {
+#if defined(__SIZEOF_INT128__)
+	unsigned __int128 full = (unsigned __int128)a * b;
+	*lo = (uint64_t)full;
+	return (uint64_t)(full>>64);
+#elif defined(_MSC_VER) && defined(_M_X64)
+	uint64_t hi;
+	*lo = _umul128(a, b, &hi);
+	return hi;
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+	*lo = a * b;
+	return __umulh(a, b);
+#else
+	uint64_t aLo = a & 0xFFFFFFFF, aHi = a >> 32;
+	uint64_t bLo = b & 0xFFFFFFFF, bHi = b >> 32;
+	uint64_t loLo = aLo * bLo, hiLo = aHi * bLo, loHi = aLo * bHi, hiHi = aHi * bHi;
+	uint64_t cross = (loLo>>32) + (hiLo&0xFFFFFFFF) + loHi;
+	*lo = (cross<<32) | (loLo&0xFFFFFFFF);
+	return (hiLo>>32) + (cross>>32) + hiHi;
+#endif
+}
+
+// clz64 returns the number of leading zero bits of x, which must be non-zero.
+static inline int clz64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+	return __builtin_clzll(x);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+	unsigned long index;
+	_BitScanReverse64(&index, x);
+	return 63 - (int)index;
+#else
+	int n = 0;
+	while (!(x & (1ULL<<63))) {
+		x <<= 1;
+		n++;
+	}
+	return n;
+#endif
+}
+
+static inline uint64_t rotateRight64(uint64_t x, int s) {
 	return (x>>s) | (x<<(64-s));
 }
 
-static void trimZeros(uint64_t x, int p, uint64_t *xp, int *pp) {
+static inline void trimZeros(uint64_t x, int p, uint64_t *xp, int *pp) {
 	const uint64_t maxUint64 = ~0ULL;
 	const uint64_t div1e8m = 0xc767074b22e90e21ULL;
 	const uint64_t div1e4m = 0xd288ce703afb7e91ULL;
@@ -65,14 +111,14 @@ static void trimZeros(uint64_t x, int p, uint64_t *xp, int *pp) {
 	*pp = p;
 }
 
-void unpack64(double f, uint64_t *mp, int *ep) {
+static inline void unpack64(double f, uint64_t *mp, int *ep) {
 	uint64_t b;
 	memcpy(&b, &f, sizeof f);
 	uint64_t m = (b&((1ULL<<52)-1))<<11;
 	int e = ((b>>52)&((1<<11)-1)) - 1086;
 	if (e == -1086) {
 		e = -1085;
-		int s = __builtin_clzll(m);
+		int s = clz64(m);
 		m <<= s;
 		e -= s;
 	} else {
@@ -84,28 +130,20 @@ void unpack64(double f, uint64_t *mp, int *ep) {
 
 typedef uint64_t unrounded;
 
-static uint64_t ufloor(unrounded u) { return (u+0) >> 2; }
-static uint64_t uceil(unrounded u) { return (u+3) >> 2; }
-static uint64_t unudge(unrounded u, int d) { return u + d; }
-static uint64_t uround(unrounded u) { return (u + 1 + ((u>>2)&1)) >> 2; }
+static inline uint64_t ufloor(unrounded u) { return (u+0) >> 2; }
+static inline uint64_t uceil(unrounded u) { return (u+3) >> 2; }
+static inline uint64_t unudge(unrounded u, int d) { return u + d; }
+static inline uint64_t uround(unrounded u) { return (u + 1 + ((u>>2)&1)) >> 2; }
 
-static uint64_t udiv(unrounded u, uint64_t d) {
-	return (u/d) | (u&1) | (u%d != 0);
-}
-
-static uint64_t ursh(unrounded u, int s) {
-	return (u>>s) | (u&1) | ((u&((1<<s)-1)) != 0);
-}
-
-static int log10Pow2(int x) {
+static inline int log10Pow2(int x) {
 	return (x * 78913) >> 18;
 }
 
-static int log2Pow10(int x) {
+static inline int log2Pow10(int x) {
 	return (x * 108853) >> 15;
 }
 
-static int skewed(int e) {
+static inline int skewed(int e) {
 	return (e*631305 - 261663) >> 21;
 }
 
@@ -123,9 +161,7 @@ struct Scalers {
 	int s;
 };
 
-static Scalers prescale(int e, int p, int lp) {
-	if(p < pow10Min || p > pow10Max)
-		abort();
+static inline Scalers prescale(int e, int p, int lp) {
 	int s = -(e + lp + 3);
 	Scalers pre;
 	p -= pow10Min;
@@ -135,15 +171,15 @@ static Scalers prescale(int e, int p, int lp) {
 	return pre;
 }
 
-static unrounded uscale(uint64_t x, Scalers c) {
+static inline unrounded uscale(uint64_t x, Scalers c) {
 	//printf("uscale x=%#llx c=%#llx %#llx %d\n", x, c.pmHi, c.pmLo, c.s);
-	unsigned __int128 full = (unsigned __int128)x * c.pmHi;
-	uint64_t hi = full>>64;
-	uint64_t mid1 = full;
+	uint64_t mid1;
+	uint64_t hi = mul64(x, c.pmHi, &mid1);
 	//printf("hi=%#llx mid1=%#llx\n", hi, mid1);
 	uint64_t sticky = 1;
 	if ((hi & ((1ULL<<c.s)-1)) == 0) {
-		uint64_t mid2 = ((unsigned __int128)x * c.pmLo) >> 64;
+		uint64_t lo2;
+		uint64_t mid2 = mul64(x, c.pmLo, &lo2);
 		//printf("mid2=%#llx\n", mid2);
 		sticky = (mid1-mid2 > 1);
 		hi -= mid1 < mid2;
@@ -151,30 +187,7 @@ static unrounded uscale(uint64_t x, Scalers c) {
 	return (hi>>c.s) | sticky;
 }
 
-uint64_t uint64pow10[] = {
-	1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
-	1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
-};
-
-void FixedWidth(double f, int n, uint64_t *dp, int *pp) {
-	uint64_t m;
-	int e;
-	unpack64(f, &m, &e);
-	//printf("unpack %.17g %#llx %d n=%d\n", f, m, e, n);
-	int p = n - 1 - log10Pow2(e+63);
-	//printf("p = %d\n", p);
-	unrounded u = uscale(m, prescale(e, p, log2Pow10(p)));
-	//printf("u = %#llx\n", u);
-	uint64_t d = uround(u);
-	//printf("d = %lld\n", d);
-	if(d >= uint64pow10[n]) {
-		d = uround(udiv(u, 10));
-		p--;
-	}
-	*dp = d;
-	*pp = -p;
-}
-
+#ifdef NOT_USED
 static int bitsLen64(uint64_t x) {
 	return 64 - __builtin_clzll(x);
 }
@@ -200,21 +213,22 @@ double Parse(uint64_t d, int p) {
 	uint64_t m = uround(u);
 	return pack64(m, -e);
 }
+#endif
 
-static void Short(double f, uint64_t *dp, int *pp) {
-	uint64_t m;
-	int e;
-	unpack64(f, &m, &e);
-
+// Short computes the shortest decimal d * 10**p for m * 2**e, where m is
+// left-justified, b0 is the number of zero bits below the mantissa of a
+// normal number (11 for double, 40 for float), and minExp is the e of the
+// smallest normal number.
+static inline void Short(uint64_t m, int e, int b0, int minExp, uint64_t *dp, int *pp) {
 	int p;
 	uint64_t min;
-	int b = 11;
-	if (m == 1ULL<<63 && e > -1085) {
+	int b = b0;
+	if (m == 1ULL<<63 && e > minExp) {
 		p = -skewed(e+b);
 		min = m - (1ULL<<(b-2));
 	} else {
-		if (e < -1085) {
-			b = 11 + (-1085 - e);
+		if (e < minExp) {
+			b = b0 + (minExp - e);
 		}
 		p = -log10Pow2(e+b);
 		min = m - (1ULL<<(b-1));
@@ -241,113 +255,7 @@ static void Short(double f, uint64_t *dp, int *pp) {
 	*pp = -p;
 }
 
-static const char i2a[] = "00010203040506070809"
-	"10111213141516171819"
-	"20212223242526272829"
-	"30313233343536373839"
-	"40414243444546474849"
-	"50515253545556575859"
-	"60616263646566676869"
-	"70717273747576777879"
-	"80818283848586878889"
-	"90919293949596979899";
-
-static void
-formatBase10(char *dst, uint64_t d64, int nd)
-{
-	while ((d64>>32) != 0) {
-		uint32_t x = d64 % 100000000;
-		d64 /= 100000000;
-		uint32_t y = x % 10000;
-		x /= 10000;
-		uint32_t x1 = (x / 100) * 2;
-		uint32_t x0 = (x % 100) * 2;
-		uint32_t y1 = (y / 100) * 2;
-		uint32_t y0 = (y % 100) * 2;
-		memcpy(dst+nd-8, i2a+x1, 2);
-		memcpy(dst+nd-6, i2a+x0, 2);
-		memcpy(dst+nd-4, i2a+y1, 2);
-		memcpy(dst+nd-2, i2a+y0, 2);
-		nd -= 8;
-	}
-
-	uint32_t d = d64;
-	while(d >= 10000) {
-		uint32_t x = d % 10000;
-		d /= 10000;
-		uint32_t x1 = (x / 100) * 2;
-		uint32_t x0 = (x % 100) * 2;
-		memcpy(dst+nd-4, i2a+x1, 2);
-		memcpy(dst+nd-2, i2a+x0, 2);
-		nd -= 4;
-	}
-	if(d >= 100) {
-		uint32_t x = d % 100;
-		d /= 100;
-		memcpy(dst+nd-2, i2a+2*x, 2);
-		nd -= 2;
-	}
-	if(d >= 10) {
-		memcpy(dst+nd-2, i2a+2*d, 2);
-		return;
-	}
-	dst[nd-1] = '0' + d;
-}
-
-static int countDigits(uint64_t d) {
-	int nd = log10Pow2(bitsLen64(d));
-	return nd + (d >= uint64pow10[nd]);
-}
-
-void Format(char *dst, uint64_t d, int p, int nd) {
-	formatBase10(dst+1, d, nd);
-	p += nd - 1;
-	dst[0] = dst[1];
-	int n = nd;
-	if(n > 1) {
-		dst[1] = '.';
-		n++;
-	}
-	dst[n] = 'e';
-	if(p<0) {
-		dst[n+1] = '-';
-		p = -p;
-	} else {
-		dst[n+1] = '+';
-	}
-	if (p < 100) {
-		memcpy(dst+n+2, i2a+2*p, 2);
-		dst[n+4] = 0;
-		return;
-	}
-	dst[n+2] = '0' + p/100;
-	memcpy(dst+n+3, i2a+2*(p%100), 2);
-	dst[n+5] = 0;
-	return;
-}
-
-static void fixed(char *dst, double f, int n) {
-	uint64_t d;
-	int p;
-	FixedWidth(f, n, &d, &p);
-	Format(dst, d, p, n);
-}
-
-static void short1(char *dst, double f) {
-	uint64_t d;
-	int p;
-	Short(f, &d, &p);
-	Format(dst, d, p, countDigits(d));
-}
-
-static void shortRaw(uint64_t *dp, int64_t *pp, double f) {
-	uint64_t d;
-	int p;
-	Short(f, &d, &p);
-	*dp = d;
-	*pp = p;
-}
-
+#ifdef NOT_USED
 static int isDigit(char c) {
 	return (unsigned char)(c-'0') <= 9;
 }
@@ -399,22 +307,40 @@ static double uscalecStrtod(char *s, char *e) {
 	return Parse(d, p-frac);
 }
 
-void uscalecBenchFixed(char *dst, int count, double *f, int nf, int digits) {
-	benchFixed(dst, count, f, nf, digits, fixed);
+#endif
+
+static inline void unpack32(float f, uint64_t *mp, int *ep) {
+	uint32_t b;
+	memcpy(&b, &f, sizeof f);
+	uint64_t m = (uint64_t)(b&((1U<<23)-1))<<40;
+	int e = ((b>>23)&((1<<8)-1)) - 190;
+	if (e == -190) {
+		e = -189;
+		int s = clz64(m);
+		m <<= s;
+		e -= s;
+	} else {
+		m |= 1ULL<< 63;
+	}
+	*mp = m;
+	*ep = e;
 }
 
-void uscalecBenchShort(char *dst, int count, double *f, int nf) {
-	benchShort(dst, count, f, nf, short1);
+// ShortestDecimal computes the shortest decimal d * 10**p that parses back
+// to f (rounding half to even), choosing the one closest to f if there are
+// several. f must be finite and strictly positive.
+static inline void ShortestDecimal(double f, uint64_t &d, int &p) {
+	uint64_t m;
+	int e;
+	unpack64(f, &m, &e);
+	Short(m, e, 11, -1085, &d, &p);
 }
 
-void uscalecBenchShortRaw(uint64_t *dp, int64_t *pp, int count, double *f, int nf) {
-	benchShortRaw(dp, pp, count, f, nf, shortRaw);
+static inline void ShortestDecimal(float f, uint64_t &d, int &p) {
+	uint64_t m;
+	int e;
+	unpack32(f, &m, &e);
+	Short(m, e, 40, -189, &d, &p);
 }
 
-double uscalecBenchParseRaw(int count, int64_t *raw, int nraw) {
-	return benchParseRaw(count, raw, nraw, Parse);
-}
-
-double uscalecBenchParse(int count, char *s) {
-	return benchParse(count, s, uscalecStrtod);
-}
+} // namespace duckdb_fpfmt
