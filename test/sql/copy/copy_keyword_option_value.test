@@ -1,0 +1,32 @@
+# name: test/sql/copy/copy_keyword_option_value.test
+# description: A keyword that is not an expression can be a COPY option value, as in Postgres' FORMAT BINARY
+# group: [copy]
+
+statement ok
+CREATE TABLE t (a INT);
+
+# BINARY is a type name keyword, so these were syntax errors. They now parse, and fail to find the format.
+statement error
+COPY t TO '{TEMP_DIR}/out.bin' (FORMAT BINARY);
+----
+Copy Function with name BINARY does not exist
+
+statement error
+COPY t FROM '{TEMP_DIR}/out.bin' (FORMAT binary, HEADER);
+----
+Copy Function with name binary does not exist
+
+# A reserved keyword is read as a word too
+statement error
+COPY t TO '{TEMP_DIR}/out.csv' (FORMAT csv, HEADER on);
+----
+the argument "on" of type VARCHAR could not be cast
+
+# Keywords that are expressions are still read as expressions
+statement ok
+COPY t TO '{TEMP_DIR}/out.csv' (FORMAT csv, HEADER false);
+
+query I
+SELECT count(*) FROM read_csv('{TEMP_DIR}/out.csv', header = false, columns = {'line': 'VARCHAR'});
+----
+0
