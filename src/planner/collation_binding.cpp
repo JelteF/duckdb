@@ -253,8 +253,8 @@ static bool PushStructCollation(ClientContext &context, unique_ptr<Expression> &
 	return true;
 }
 
-//! Pushes a collation into a LIST/ARRAY type by wrapping the source in a list_transform that applies the collation to
-//! every element via a lambda. Returns false if the elements do not require collation, or if list_transform is not
+//! Pushes a collation into a LIST/ARRAY/MAP type by wrapping the source in a list_transform that applies the collation
+//! to every element via a lambda. Returns false if the elements do not require collation, or if list_transform is not
 //! available (i.e. the core_functions extension is not loaded).
 static bool PushNestedCollation(ClientContext &context, unique_ptr<Expression> &source, const LogicalType &child_type,
                                 CollationType type, const CollationBinding &binding) {
@@ -278,12 +278,28 @@ static bool PushNestedCollation(ClientContext &context, unique_ptr<Expression> &
 	auto bound_lambda =
 	    make_uniq<BoundLambdaExpression>(ExpressionType::LAMBDA, LogicalType::LAMBDA, std::move(lambda_body), idx_t(1));
 	bound_lambda->SetParameterNames({lambda_parameter});
+	FunctionBinder function_binder(context);
+	ErrorData error;
+	if (source->GetReturnType().id() == LogicalTypeId::MAP) {
+		// list_transform does not take a MAP. A MAP compares as the list of its entries, so collate that list. The
+		// result stays a list, because collated keys are not necessarily unique.
+		auto map_entries = catalog.GetEntry<ScalarFunctionCatalogEntry>(
+		    context, QualifiedName(catalog.GetName(), Identifier::DefaultSchema(), "map_entries"),
+		    OnEntryNotFound::RETURN_NULL);
+		if (!map_entries) {
+			return false;
+		}
+		vector<unique_ptr<Expression>> map_children;
+		map_children.push_back(std::move(source));
+		source = function_binder.BindScalarFunction(*map_entries, std::move(map_children), error);
+		if (!source) {
+			error.Throw();
+		}
+	}
 	vector<unique_ptr<Expression>> children;
 	children.push_back(std::move(source));
 	children.push_back(std::move(bound_lambda));
 
-	FunctionBinder function_binder(context);
-	ErrorData error;
 	auto function = function_binder.BindScalarFunction(*list_transform, std::move(children), error);
 	if (!function) {
 		error.Throw();
@@ -294,12 +310,12 @@ static bool PushNestedCollation(ClientContext &context, unique_ptr<Expression> &
 
 bool CollationBinding::PushCollation(ClientContext &context, unique_ptr<Expression> &source,
                                      const LogicalType &sql_type, CollationType type) const {
-	// Leave collation of aliased structs, lists and arrays to the registered callbacks.
+	// Leave collation of aliased structs, lists, maps and arrays to the registered callbacks.
 	if (!sql_type.HasAlias()) {
 		if (StructType::IsStruct(sql_type)) {
 			return PushStructCollation(context, source, sql_type, type, *this);
 		}
-		if (sql_type.id() == LogicalTypeId::LIST) {
+		if (sql_type.id() == LogicalTypeId::LIST || sql_type.id() == LogicalTypeId::MAP) {
 			return PushNestedCollation(context, source, ListType::GetChildType(sql_type), type, *this);
 		}
 		if (sql_type.id() == LogicalTypeId::ARRAY) {
