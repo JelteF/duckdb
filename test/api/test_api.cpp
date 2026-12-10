@@ -1,6 +1,7 @@
 #include "catch.hpp"
 #include "test_helpers.hpp"
 #include "duckdb/common/checksum.hpp"
+#include "duckdb/function/type_constructor.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/main/connection_manager.hpp"
@@ -30,6 +31,22 @@ TEST_CASE("Test comment in CPP API", "[api]") {
 	con.Query("--ups");
 	//! Should not crash
 	REQUIRE(1);
+}
+
+TEST_CASE("Test TypeArgument names", "[api]") {
+	TypeArgument literal("width", Value::INTEGER(1));
+	REQUIRE(literal.HasName());
+	REQUIRE(literal.IsNamed("width"));
+
+	string name = "scale";
+	TypeArgument from_string(name, Value::INTEGER(2), QueryLocation());
+	REQUIRE(from_string.IsNamed("scale"));
+
+	// a string name is positional when empty, an Identifier name is named even when empty
+	REQUIRE(!TypeArgument("", Value::INTEGER(3)).HasName());
+	REQUIRE(!TypeArgument(string(), Value::INTEGER(3)).HasName());
+	REQUIRE(!TypeArgument(Identifier(), Value::INTEGER(3)).HasName());
+	REQUIRE(TypeArgument(Identifier(string()), Value::INTEGER(3)).HasName());
 }
 
 TEST_CASE("Test StarExpression replace_list parameter", "[api]") {
@@ -1204,6 +1221,61 @@ TEST_CASE("Test internal connections follow the interrupts of their base client"
 		interrupter.join();
 		REQUIRE(result->HasError());
 		REQUIRE(std::chrono::steady_clock::now() - start < std::chrono::seconds(30));
+	}
+}
+
+struct InterruptHookState : public ClientContextState {
+	explicit InterruptHookState(bool handle_p) : handle(handle_p) {
+	}
+	bool OnInterrupt(const ClientContext &context) override {
+		calls++;
+		return handle;
+	}
+	bool handle;
+	idx_t calls = 0;
+};
+
+TEST_CASE("Test a registered state can handle an interrupt instead of failing the query", "[api]") {
+	DuckDB db;
+	Connection con(db);
+	auto &context = *con.context;
+	auto &registered_state = context.context->GetRegisteredState();
+
+	SECTION("A handled interrupt does not fail the query") {
+		auto hook = registered_state.GetOrCreate<InterruptHookState>("interrupt_hook", true);
+		context.Interrupt();
+		// only acting on the interrupt gives the state the chance to handle it
+		REQUIRE(context.IsInterrupted());
+		REQUIRE(hook->calls == 0);
+		REQUIRE_NOTHROW(context.HandlePossibleInterrupt());
+		REQUIRE_NOTHROW(context.InterruptCheck());
+		// handling it suppresses further interrupts, so the state is not asked again
+		context.Interrupt();
+		REQUIRE_NOTHROW(context.HandlePossibleInterrupt());
+		REQUIRE(hook->calls == 1);
+		context.ClearInterrupt();
+		registered_state.Remove("interrupt_hook");
+	}
+
+	SECTION("A handled deadline does not fail the query") {
+		auto hook = registered_state.GetOrCreate<InterruptHookState>("interrupt_hook", true);
+		context.query_deadline = 1;
+		REQUIRE_NOTHROW(context.InterruptCheck());
+		REQUIRE_NOTHROW(context.InterruptCheck());
+		REQUIRE(hook->calls == 1);
+		context.query_deadline.SetInvalid();
+		context.ClearInterrupt();
+		registered_state.Remove("interrupt_hook");
+	}
+
+	SECTION("An interrupt that is not handled fails the query") {
+		auto hook = registered_state.GetOrCreate<InterruptHookState>("interrupt_hook", false);
+		context.Interrupt();
+		REQUIRE_THROWS(context.HandlePossibleInterrupt());
+		REQUIRE_THROWS(context.InterruptCheck());
+		REQUIRE(hook->calls > 0);
+		context.ClearInterrupt();
+		registered_state.Remove("interrupt_hook");
 	}
 }
 
