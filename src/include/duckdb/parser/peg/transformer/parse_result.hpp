@@ -270,11 +270,13 @@ struct EndOfInputParseResult : ParseResult {
 
 struct KeywordParseResult : ParseResult {
 	static constexpr ParseResultType TYPE = ParseResultType::KEYWORD;
-	string keyword;
+	//! The text is that of the token, which outlives the parse results built from it
+	const string &keyword;
 
-	explicit KeywordParseResult(string keyword_p, optional_idx offset, optional_idx length = optional_idx())
-	    : ParseResult(TYPE, offset, length), keyword(std::move(keyword_p)) {
+	KeywordParseResult(const string &keyword_p, optional_idx offset, optional_idx length = optional_idx())
+	    : ParseResult(TYPE, offset, length), keyword(keyword_p) {
 	}
+	KeywordParseResult(string &&keyword_p, optional_idx offset, optional_idx length = optional_idx()) = delete;
 
 	void ToStringInternal(std::stringstream &ss, std::unordered_set<const ParseResult *> &visited,
 	                      const std::string &indent, bool is_last) const override {
@@ -476,15 +478,19 @@ template <>
 struct ParseResultNeedsDestructor<OptionalParseResult> : std::false_type {};
 template <>
 struct ParseResultNeedsDestructor<ChoiceParseResult> : std::false_type {};
+template <>
+struct ParseResultNeedsDestructor<KeywordParseResult> : std::false_type {};
 
 class NumberParseResult : public ParseResult {
 public:
 	static constexpr ParseResultType TYPE = ParseResultType::NUMBER;
 
-	explicit NumberParseResult(string number_p, optional_idx offset, optional_idx length = optional_idx())
-	    : ParseResult(TYPE, offset, length), number(std::move(number_p)) {
+	//! The text is that of the token, which outlives the parse results built from it
+	NumberParseResult(const string &number_p, optional_idx offset, optional_idx length = optional_idx())
+	    : ParseResult(TYPE, offset, length), number(number_p) {
 	}
-	string number;
+	NumberParseResult(string &&number_p, optional_idx offset, optional_idx length = optional_idx()) = delete;
+	const string &number;
 
 	void ToStringInternal(std::stringstream &ss, std::unordered_set<const ParseResult *> &visited,
 	                      const std::string &indent, bool is_last) const override {
@@ -492,6 +498,8 @@ public:
 		ss << ": " << number << "\n";
 	}
 };
+template <>
+struct ParseResultNeedsDestructor<NumberParseResult> : std::false_type {};
 
 class StringLiteralParseResult : public ParseResult {
 public:
