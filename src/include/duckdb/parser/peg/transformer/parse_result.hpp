@@ -145,6 +145,9 @@ public:
 	//! Set when a collapsible rule handed this result out in place of its own, so the transformer runs this
 	//! result's rule rather than the one the parent asked for
 	bool collapsed = false;
+	//! Set when a rule that nests expressions collapsed into this result, so the result still counts towards
+	//! max_expression_depth for it
+	bool collapsed_nesting = false;
 
 	void SetRule(const CompiledGrammarRule &rule_p) {
 		rule = rule_p;
