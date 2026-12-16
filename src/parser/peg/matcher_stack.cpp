@@ -204,6 +204,12 @@ public:
 		choice_index = single_choice ? selected.GetIndex() : 0;
 	}
 
+	bool ForwardsAlternative(const MatcherResult &alternative_result) const {
+		auto &current_matcher = matcher.get();
+		return current_matcher.IsCollapsible() && current_matcher.matchers.size() == 1 &&
+		       alternative_result.HasParseResult() && alternative_result.GetParseResult()->GetRule();
+	}
+
 	static bool IsEmptyOptional(ParseResult &result) {
 		return result.type == ParseResultType::OPTIONAL && !result.Cast<OptionalParseResult>().HasResult();
 	}
@@ -237,8 +243,8 @@ public:
 			list_state.added_suggestions.reset();
 			return true;
 		}
-		if (matcher.get().matchers.size() <= 1) {
-			return false;
+		if (matcher.get().matchers.size() == 1) {
+			return true;
 		}
 		for (idx_t i = 1; i < matcher.get().matchers.size(); i++) {
 			auto &child = matcher.get().matchers[i].get();
@@ -259,7 +265,11 @@ public:
 			list_state.added_suggestions.reset();
 			list_state.rule = first_choice->GetRule();
 			if (child_result->IsSuccess()) {
-				child_result = MakeChoiceResult(list_state, *child_result, choice_index, start_offset);
+				// a collapsible rule that is only this choice hands out the alternative's result, which StepMember
+				// then collapses into, so no choice result is built for it
+				if (!ForwardsAlternative(*child_result)) {
+					child_result = MakeChoiceResult(list_state, *child_result, choice_index, start_offset);
+				}
 				first_choice = nullptr;
 				return ListStep::CHILDREN;
 			}
@@ -324,6 +334,7 @@ public:
 	//! Steps the children of the current member once: dispatches a child or completes the member
 	ListStep StepMember(optional<MatcherResult> &child_result, optional<MatchInput> &next, MatcherResult &completed) {
 		// a collapsed group tail moves the frame to the group's root first
+		auto &member_matcher = matcher.get();
 		auto collapsed_tail = child_result && child_result->IsSuccess() && child_result->HasParseResult() &&
 		                      result_count == 0 && TryCollapseEmptyTail(*child_result->GetParseResult());
 		if (collapsed_tail) {
@@ -333,7 +344,7 @@ public:
 				state.token_iterator.SetPosition(list_state.token_iterator);
 			}
 			DiscardSuggestions();
-			child_result->GetParseResult()->collapsed = true;
+			MarkCollapsed(*child_result->GetParseResult(), member_matcher);
 			completed = *child_result;
 			return ListStep::MEMBER_MATCHED;
 		}
@@ -411,7 +422,7 @@ public:
 		if (current_matcher.IsCollapsible()) {
 			auto collapsible = FindCollapsibleResult();
 			if (collapsible) {
-				collapsible->collapsed = true;
+				MarkCollapsed(*collapsible, current_matcher);
 				return MatcherResult::Success(collapsible);
 			}
 		}
@@ -425,6 +436,14 @@ public:
 		}
 		return result_state.AllocateParseResult<ListParseResult>(
 		    unsafe_array_ptr<reference<ParseResult>>(results.get(), result_count), named_matcher, start_offset);
+	}
+
+	static void MarkCollapsed(ParseResult &result, const ListMatcher &collapsed_rule) {
+		result.collapsed = true;
+		auto rule = collapsed_rule.GetRule();
+		if (rule && rule->expression_depth == ExpressionDepthKind::NESTING) {
+			result.collapsed_nesting = true;
+		}
 	}
 
 	//! The child that can stand in for this rule's own result, or nullptr when the rule has to build one
@@ -550,6 +569,56 @@ private:
 		if (auto current = repeat_state.token_iterator.Current()) {
 			start_offset = optional_idx(current->offset);
 		}
+		fused_element = FusableElement(matcher_p, repeat_state);
+	}
+
+public:
+	//! `List(X) <- X (',' X)* ','?` is how every comma separated list is written: its `(',' X)` element is a list
+	//! without a rule that only sequences an atom and an operand. The repeat matches such an element itself, which
+	//! saves it a frame per item. An element that would do anything else in its own frame keeps it.
+	static optional_ptr<const ListMatcher> FusableElement(const RepeatMatcher &repeat, MatchState &state) {
+		auto &element = repeat.GetChildMatcher();
+		if (!element.IsStructural() || element.Type() != MatcherType::LIST || element.GetRule() || element.HasName() ||
+		    element.IsPackratMemoized() || element.IsCollapsible() || !element.GetLabel().empty() ||
+		    !state.BuildParseResult()) {
+			return nullptr;
+		}
+		auto &list = element.Cast<ListMatcher>();
+		if (list.matchers.size() != 2 || list.suppress_suggestions) {
+			return nullptr;
+		}
+		auto &lead = list.matchers[0].get();
+		if (lead.IsStructural() || !lead.IsAtomic()) {
+			return nullptr;
+		}
+		// auto-completion needs the suggestions that the element's own frame adds at the cursor
+		if (state.token_iterator.HasAutocompleteCursor()) {
+			return nullptr;
+		}
+		return list;
+	}
+
+	//! The result the element's own frame would have built from its lead and the rest of it
+	MatcherResult CompleteFusedElement(const MatcherResult &rest_result) {
+		auto lead_result = *fused_lead;
+		fused_lead.reset();
+		if (!rest_result.IsSuccess()) {
+			repeat_state.token_iterator.SetPosition(fused_position);
+			return rest_result;
+		}
+		auto lead = lead_result.GetParseResult();
+		auto rest = rest_result.GetParseResult();
+		idx_t count = (lead ? 1 : 0) + (rest ? 1 : 0);
+		auto children = state.context.allocator.AllocateChildren(count);
+		idx_t index = 0;
+		if (lead) {
+			new (children.data() + index++) reference<ParseResult>(*lead);
+		}
+		if (rest) {
+			new (children.data() + index++) reference<ParseResult>(*rest);
+		}
+		repeat_state.rule = nullptr;
+		return repeat_state.AllocateParseResult<ListParseResult>(children, nullptr, fused_offset);
 	}
 
 public:
@@ -579,6 +648,12 @@ public:
 	bool awaiting_child = false;
 	//! the frame stands for the optional around the repetition
 	bool optional_wrapper;
+	//! the element when it is matched in this frame, see FusableElement
+	optional_ptr<const ListMatcher> fused_element;
+	//! the result of the element's lead while the rest of the element is matched
+	optional<MatcherResult> fused_lead;
+	idx_t fused_position = 0;
+	optional_idx fused_offset;
 };
 struct OpaqueMatchFrame final : MatchStackFrame {
 	OpaqueMatchFrame(MatchInput input, ArenaAllocator::Position mark, const PackratMatchState &packrat)
@@ -799,6 +874,9 @@ MatchStep MatchStack::ExecuteInternal(optional_ptr<MatchStack> stack, MatchStack
 			D_ASSERT(f.awaiting_child == child_result.has_value());
 			if (child_result) {
 				f.awaiting_child = false;
+				if (f.fused_lead) {
+					child_result = f.CompleteFusedElement(*child_result);
+				}
 				if (!child_result->IsSuccess()) {
 					completed = f.matched_once ? f.CreateResult() : f.NoMatch();
 					break;
@@ -814,6 +892,24 @@ MatchStep MatchStack::ExecuteInternal(optional_ptr<MatchStack> stack, MatchStack
 					completed = f.CreateResult();
 					break;
 				}
+			}
+			if (!SINGLE_STEP && f.fused_element) {
+				// match the element's leading atom here and ask only for the rest, so the element needs no frame
+				auto &lead = f.fused_element->matchers[0].get();
+				f.fused_position = f.repeat_state.token_iterator.Position();
+				auto current = f.repeat_state.token_iterator.Current();
+				f.fused_offset = current ? optional_idx(current->offset) : optional_idx();
+				auto lead_result = stack->ExecuteAtomicMatcher(MatchInput {lead, f.repeat_state});
+				if (!lead_result.IsSuccess()) {
+					f.repeat_state.token_iterator.SetPosition(f.fused_position);
+					completed = f.matched_once ? f.CreateResult() : f.NoMatch();
+					break;
+				}
+				f.fused_lead = lead_result;
+				f.awaiting_child = true;
+				next.emplace(MatchInput {f.fused_element->matchers[1].get(), f.repeat_state});
+				has_child = true;
+				break;
 			}
 			f.awaiting_child = true;
 			next.emplace(MatchInput {f.matcher.GetChildMatcher(), f.repeat_state});
