@@ -45,6 +45,10 @@ public:
 	DUCKDB_API idx_t Size() const {
 		return tokens.size();
 	}
+	//! An auto-completion cursor is always the last token
+	bool HasAutocompleteCursor() const {
+		return !tokens.empty() && tokens.back().type == TokenType::END_OF_INPUT_AUTOCOMPLETE;
+	}
 	DUCKDB_API idx_t EndOffset() const;
 	//! Byte offset just past the last consumed token, or 0 if no token has been consumed yet
 	DUCKDB_API idx_t ConsumedEndOffset() const;

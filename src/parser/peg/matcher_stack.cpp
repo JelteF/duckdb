@@ -569,6 +569,56 @@ private:
 		if (auto current = repeat_state.token_iterator.Current()) {
 			start_offset = optional_idx(current->offset);
 		}
+		fused_element = FusableElement(matcher_p, repeat_state);
+	}
+
+public:
+	//! `List(X) <- X (',' X)* ','?` is how every comma separated list is written: its `(',' X)` element is a list
+	//! without a rule that only sequences an atom and an operand. The repeat matches such an element itself, which
+	//! saves it a frame per item. An element that would do anything else in its own frame keeps it.
+	static optional_ptr<const ListMatcher> FusableElement(const RepeatMatcher &repeat, MatchState &state) {
+		auto &element = repeat.GetChildMatcher();
+		if (!element.IsStructural() || element.Type() != MatcherType::LIST || element.GetRule() || element.HasName() ||
+		    element.IsPackratMemoized() || element.IsCollapsible() || !element.GetLabel().empty() ||
+		    !state.BuildParseResult()) {
+			return nullptr;
+		}
+		auto &list = element.Cast<ListMatcher>();
+		if (list.matchers.size() != 2 || list.suppress_suggestions) {
+			return nullptr;
+		}
+		auto &lead = list.matchers[0].get();
+		if (lead.IsStructural() || !lead.IsAtomic()) {
+			return nullptr;
+		}
+		// auto-completion needs the suggestions that the element's own frame adds at the cursor
+		if (state.token_iterator.HasAutocompleteCursor()) {
+			return nullptr;
+		}
+		return list;
+	}
+
+	//! The result the element's own frame would have built from its lead and the rest of it
+	MatcherResult CompleteFusedElement(const MatcherResult &rest_result) {
+		auto lead_result = *fused_lead;
+		fused_lead.reset();
+		if (!rest_result.IsSuccess()) {
+			repeat_state.token_iterator.SetPosition(fused_position);
+			return rest_result;
+		}
+		auto lead = lead_result.GetParseResult();
+		auto rest = rest_result.GetParseResult();
+		idx_t count = (lead ? 1 : 0) + (rest ? 1 : 0);
+		auto children = state.context.allocator.AllocateChildren(count);
+		idx_t index = 0;
+		if (lead) {
+			new (children.data() + index++) reference<ParseResult>(*lead);
+		}
+		if (rest) {
+			new (children.data() + index++) reference<ParseResult>(*rest);
+		}
+		repeat_state.rule = nullptr;
+		return repeat_state.AllocateParseResult<ListParseResult>(children, nullptr, fused_offset);
 	}
 
 public:
@@ -598,6 +648,12 @@ public:
 	bool awaiting_child = false;
 	//! the frame stands for the optional around the repetition
 	bool optional_wrapper;
+	//! the element when it is matched in this frame, see FusableElement
+	optional_ptr<const ListMatcher> fused_element;
+	//! the result of the element's lead while the rest of the element is matched
+	optional<MatcherResult> fused_lead;
+	idx_t fused_position = 0;
+	optional_idx fused_offset;
 };
 struct OpaqueMatchFrame final : MatchStackFrame {
 	OpaqueMatchFrame(MatchInput input, ArenaAllocator::Position mark, const PackratMatchState &packrat)
@@ -818,6 +874,9 @@ MatchStep MatchStack::ExecuteInternal(optional_ptr<MatchStack> stack, MatchStack
 			D_ASSERT(f.awaiting_child == child_result.has_value());
 			if (child_result) {
 				f.awaiting_child = false;
+				if (f.fused_lead) {
+					child_result = f.CompleteFusedElement(*child_result);
+				}
 				if (!child_result->IsSuccess()) {
 					completed = f.matched_once ? f.CreateResult() : f.NoMatch();
 					break;
@@ -833,6 +892,24 @@ MatchStep MatchStack::ExecuteInternal(optional_ptr<MatchStack> stack, MatchStack
 					completed = f.CreateResult();
 					break;
 				}
+			}
+			if (!SINGLE_STEP && f.fused_element) {
+				// match the element's leading atom here and ask only for the rest, so the element needs no frame
+				auto &lead = f.fused_element->matchers[0].get();
+				f.fused_position = f.repeat_state.token_iterator.Position();
+				auto current = f.repeat_state.token_iterator.Current();
+				f.fused_offset = current ? optional_idx(current->offset) : optional_idx();
+				auto lead_result = stack->ExecuteAtomicMatcher(MatchInput {lead, f.repeat_state});
+				if (!lead_result.IsSuccess()) {
+					f.repeat_state.token_iterator.SetPosition(f.fused_position);
+					completed = f.matched_once ? f.CreateResult() : f.NoMatch();
+					break;
+				}
+				f.fused_lead = lead_result;
+				f.awaiting_child = true;
+				next.emplace(MatchInput {f.fused_element->matchers[1].get(), f.repeat_state});
+				has_child = true;
+				break;
 			}
 			f.awaiting_child = true;
 			next.emplace(MatchInput {f.matcher.GetChildMatcher(), f.repeat_state});
